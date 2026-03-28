@@ -13,6 +13,7 @@ add_subdirectory(ext/FatFs_SPI build)
 add_executable(RP2040_GB
         src/main.c
         src/mk_ili9225.c
+        src/pico_boy_splash.c
         ext/minigb_apu/minigb_apu.c
         ext/i2s/i2s.c
 )
@@ -44,10 +45,12 @@ function(pico_add_verbose_dis_output TARGET)
 		)
 endfunction()
 
-pico_set_binary_type(RP2040_GB copy_to_ram)
-#pico_set_binary_type(RP2040_GB no_flash)
+pico_set_binary_type(RP2040_GB default)
+#pico_set_binary_type(RP2040_GB copy_to_ram)
 pico_enable_stdio_usb(RP2040_GB 1)
 pico_enable_stdio_uart(RP2040_GB 0)
 pico_add_verbose_dis_output(RP2040_GB)
 pico_add_bin_output(RP2040_GB)
 pico_add_uf2_output(RP2040_GB)
+add_compile_options(-specs=nano.specs)
+add_link_options(-specs=nano.specs)

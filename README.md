@@ -67,6 +67,8 @@ The SD card is used to store game roms and save game progress. For this project,
 * Copy your .gb files to the SD card root folder (subfolders are not supported at this time)
 * Insert the SD card into the ILI9225 SD card slot using a Micro SD adapter
 
+**Note:** The Pico Boy splash screen is now embedded in the firmware and will display automatically for 3 seconds on startup before showing the game menu.
+
 # Building from source
 The [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) is required to build this project. Make sure you are able to compile an [example project](https://github.com/raspberrypi/pico-examples#first--examples) before continuing.
 

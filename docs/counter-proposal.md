@@ -1,0 +1,1 @@
+while a rom is loaded I want a counter that increases with every button push in the upper left corner on the screen

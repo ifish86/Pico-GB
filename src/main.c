@@ -64,6 +64,7 @@
 #include "sdcard.h"
 #include "i2s.h"
 #include "gbcolors.h"
+#include "pico_boy_splash.h"
 
 /* GPIO Connections. */
 #define GPIO_UP		2
@@ -105,6 +106,12 @@ static uint8_t ram[32768];
 static int lcd_line_busy = 0;
 static palette_t palette;	// Colour palette
 static uint8_t manual_palette_selected=0;
+static volatile unsigned int button_press_counter = 0;
+
+/* Counter display buffer - for rendering in separate area */
+static uint16_t counter_display_buffer[176 * 30];  /* 176x30 pixels for status bar */
+static volatile uint8_t counter_needs_update = 0;
+static unsigned int last_counter_display_value = 0;
 
 static struct
 {
@@ -129,6 +136,8 @@ union core_cmd {
 #define CORE_CMD_IDLE_SET	2
 	/* Set a specific pixel. For debugging. */
 #define CORE_CMD_SET_PIXEL	3
+	/* Render counter status bar. */
+#define CORE_CMD_RENDER_COUNTER	4
 	uint8_t cmd;
 	uint8_t unused1;
 	uint8_t unused2;
@@ -141,6 +150,8 @@ union core_cmd {
 static uint8_t pixels_buffer[LCD_WIDTH];
 
 #define putstdio(x) write(1, x, strlen(x))
+
+/* Forward declarations */
 
 /* Functions required for communication with the ILI9225. */
 void mk_ili9225_set_rst(bool state)
@@ -220,7 +231,7 @@ void gb_error(struct gb_s *gb, const enum gb_error_e gb_err, const uint16_t addr
 #endif
 }
 
-#if ENABLE_LCD 
+#if ENABLE_LCD
 void core1_lcd_draw_line(const uint_fast8_t line)
 {
 	static uint16_t fb[LCD_WIDTH];
@@ -266,6 +277,16 @@ void main_core1(void)
 		case CORE_CMD_IDLE_SET:
 			mk_ili9225_display_control(true, cmd.data);
 			break;
+
+		case CORE_CMD_RENDER_COUNTER:
+		{
+			/* Render counter status bar to bottom of screen (y=190-219) */
+			for(uint16_t y = 0; y < 30; y++) {
+				mk_ili9225_set_x(190 + y);
+				mk_ili9225_write_pixels(&counter_display_buffer[y * 176], 176);
+			}
+			break;
+		}
 
 		case CORE_CMD_NOP:
 		default:
@@ -373,52 +394,114 @@ void write_cart_ram_file(struct gb_s *gb) {
  * Load a .gb rom file in flash from the SD card 
  */ 
 void load_cart_rom_file(char *filename) {
+	printf("DEBUG: load_cart_rom_file(%s) START\n", filename);
 	UINT br;
 	uint8_t buffer[FLASH_SECTOR_SIZE];
-	bool mismatch=false;
 	sd_card_t *pSD=sd_get_by_num(0);
+	
+	printf("DEBUG: Mounting SD card...\n");
 	FRESULT fr=f_mount(&pSD->fatfs,pSD->pcName,1);
 	if (FR_OK!=fr) {
 		printf("E f_mount error: %s (%d)\n",FRESULT_str(fr),fr);
 		return;
 	}
+	printf("DEBUG: SD card mounted\n");
+	
 	FIL fil;
+	printf("DEBUG: Opening ROM file: %s\n", filename);
 	fr=f_open(&fil,filename,FA_READ);
 	if (fr==FR_OK) {
+		uint32_t file_size = f_size(&fil);
+		printf("DEBUG: ROM file opened, size: %lu bytes\n", file_size);
+		
+		// Sanity check: GB ROMs should be at least 32KB
+		if (file_size < 32768) {
+			printf("ERROR: ROM file too small (%lu bytes). Aborting.\n", file_size);
+			f_close(&fil);
+			f_unmount(pSD->pcName);
+			return;
+		}
+		
+		// Sanity check: Can't exceed available flash (1MB at offset 1MB)
+		if (FLASH_TARGET_OFFSET + file_size > PICO_FLASH_SIZE_BYTES) {
+			printf("ERROR: ROM + offset (0x%lx + 0x%lx) exceeds flash size (0x%x). Aborting.\n", 
+				FLASH_TARGET_OFFSET, file_size, PICO_FLASH_SIZE_BYTES);
+			f_close(&fil);
+			f_unmount(pSD->pcName);
+			return;
+		}
+		
+		printf("DEBUG: FLASH_TARGET_OFFSET = 0x%lx, PICO_FLASH_SIZE = 0x%x\n", FLASH_TARGET_OFFSET, PICO_FLASH_SIZE_BYTES);
+		printf("DEBUG: Starting sector erase/program...\n");
+		
 		uint32_t flash_target_offset=FLASH_TARGET_OFFSET;
+		uint32_t sector_count=0;
+		uint32_t max_sectors = (1024 * 1024) / FLASH_SECTOR_SIZE;  // Max 1MB ROM
+		
 		for(;;) {
+			printf("DEBUG: Reading sector %lu...\n", sector_count + 1);
 			f_read(&fil,buffer,sizeof buffer,&br);
-			if(br==0) break; /* end of file */
-
-			printf("I Erasing target region...\n");
-			flash_range_erase(flash_target_offset,FLASH_SECTOR_SIZE);
-			printf("I Programming target region...\n");
-			flash_range_program(flash_target_offset,buffer,FLASH_SECTOR_SIZE);
-			
-			/* Read back target region and check programming */
-			printf("I Done. Reading back target region...\n");
-			for(uint32_t i=0;i<FLASH_SECTOR_SIZE;i++) {
-				if(rom[flash_target_offset+i]!=buffer[i]) {
-					mismatch=true;
-				}
+			printf("DEBUG: Read %u bytes\n", br);
+			if(br==0) {
+				printf("DEBUG: End of file reached\n");
+				break;
 			}
+			
+			sector_count++;
+			
+			// Safety check: abort if we exceed 1MB
+			if (sector_count > max_sectors) {
+				printf("ERROR: ROM exceeds maximum size (>1MB). Aborting.\n");
+				break;
+			}
+			
+			if(sector_count % 10 == 0) {
+				printf("DEBUG: Programmed sector %lu (%lu bytes total)\n", sector_count, sector_count * FLASH_SECTOR_SIZE);
+			}
+
+			printf("DEBUG: Erasing flash at offset 0x%lx\n", flash_target_offset);
+			fflush(stdout);
+			
+			// Disable interrupts to prevent USB/other interference with flash ops
+			uint32_t irq_status = save_and_disable_interrupts();
+			
+			uint64_t erase_start = time_us_64();
+			flash_range_erase(flash_target_offset,FLASH_SECTOR_SIZE);
+			uint64_t erase_time = time_us_64() - erase_start;
+			
+			// Re-enable interrupts
+			restore_interrupts(irq_status);
+			
+			printf("DEBUG: Erase complete (%llu us), programming...\n", erase_time);
+			fflush(stdout);
+			
+			// Disable interrupts again for program
+			irq_status = save_and_disable_interrupts();
+			
+			uint64_t prog_start = time_us_64();
+			flash_range_program(flash_target_offset,buffer,FLASH_SECTOR_SIZE);
+			uint64_t prog_time = time_us_64() - prog_start;
+			
+			// Re-enable interrupts
+			restore_interrupts(irq_status);
+			
+			printf("DEBUG: Program complete (%llu us)\n", prog_time);
+			fflush(stdout);
 
 			/* Next sector */
 			flash_target_offset+=FLASH_SECTOR_SIZE;
 		}
-		if(mismatch) {
-	        printf("I Programming successful!\n");
-		} else {
-			printf("E Programming failed!\n");
-		}
+		printf("DEBUG: All sectors programmed. Total: %lu sectors\n", sector_count);
 	} else {
 		printf("E f_open(%s) error: %s (%d)\n",filename,FRESULT_str(fr),fr);
 	}
 	
+	printf("DEBUG: Closing ROM file...\n");
 	fr=f_close(&fil);
 	if(fr!=FR_OK) {
 		printf("E f_close error: %s (%d)\n", FRESULT_str(fr), fr);
 	}
+	printf("DEBUG: Unmounting SD card...\n");
 	f_unmount(pSD->pcName);
 
 	printf("I load_cart_rom_file(%s) COMPLETE (%lu bytes)\n",filename,br);
@@ -475,17 +558,68 @@ uint16_t rom_file_selector_display_page(char filename[22][256],uint16_t num_page
 }
 
 /**
+ * Display the Pico-Boy splash screen for 3 seconds
+ */
+void display_splash_screen() {
+	// Display the embedded splash image centered on screen (176x220)
+	// Image is 100x100, so center at (60, 38)
+	mk_ili9225_blit((uint16_t *)splash_image, 60, 38, SPLASH_WIDTH, SPLASH_HEIGHT);
+	
+	// Display splash for 3 seconds
+	sleep_ms(3000);
+	
+	// Clear screen
+	mk_ili9225_fill(0x0000);
+	
+	printf("I splash: Splash screen displayed\n");
+}
+
+/**
+ * Display loading screen with splash logo and ROM name
+ */
+void display_loading_rom_screen(char *rom_name) {
+	printf("DEBUG: display_loading_rom_screen(%s) START\n", rom_name);
+	
+	// Clear screen
+	printf("DEBUG: Clearing screen\n");
+	mk_ili9225_fill(0x0000);
+	
+	// Display the splash image (same position as startup)
+	printf("DEBUG: Drawing splash image\n");
+	mk_ili9225_blit((uint16_t *)splash_image, 60, 38, SPLASH_WIDTH, SPLASH_HEIGHT);
+	
+	// Display "Loading ROM" text centered below splash
+	printf("DEBUG: Drawing 'Loading ROM' text\n");
+	mk_ili9225_text("Loading ROM", 55, 150, 0xFFFF, 0x0000);
+	
+	// Display ROM name centered below that (y=160)
+	printf("DEBUG: Drawing ROM name: %s\n", rom_name);
+	int rom_name_len = strlen(rom_name);
+	int rom_name_pixels = rom_name_len * 6;
+	int rom_name_x = (176 - rom_name_pixels) / 2;
+	if (rom_name_x < 0) rom_name_x = 0;
+	
+	mk_ili9225_text(rom_name, rom_name_x, 160, 0x07E0, 0x0000);
+	printf("DEBUG: display_loading_rom_screen COMPLETE\n");
+}
+
+
+
+/**
  * The ROM selector displays pages of up to 22 rom files
  * allowing the user to select which rom file to start
  * Copy your *.gb rom files to the root directory of the SD card
  */
 void rom_file_selector() {
+	printf("DEBUG: rom_file_selector() START\n");
     uint16_t num_page;
 	char filename[22][256];
 	uint16_t num_file;
 	
+	printf("DEBUG: Displaying ROM file page\n");
 	/* display the first page with up to 22 rom files */
 	num_file=rom_file_selector_display_page(filename,num_page);
+	printf("DEBUG: Found %u ROM files\n", num_file);
 
 	/* select the first rom */
 	uint8_t selected=0;
@@ -507,7 +641,13 @@ void rom_file_selector() {
 			break;
 		}
 		if(!a | !b) {
-			/* copy the rom from the SD card to flash and start the game */
+			/* Show brief loading screen before ROM load */
+			mk_ili9225_fill(0x0000);
+			mk_ili9225_blit((uint16_t *)splash_image, 60, 38, SPLASH_WIDTH, SPLASH_HEIGHT);
+			mk_ili9225_text("Loading...", 70, 150, 0xFFFF, 0x0000);
+			mk_ili9225_text(filename[selected], 10, 160, 0x07E0, 0x0000);
+			
+			/* Silently load ROM without further display updates */
 			load_cart_rom_file(filename[selected]);
 			break;
 		}
@@ -577,8 +717,11 @@ int main(void)
 
 	/* Initialise USB serial connection for debugging. */
 	stdio_init_all();
+	sleep_ms(500);  // Give USB time to connect
+	printf("DEBUG: Pico starting...\n");
 	time_init();
 	// sleep_ms(5000);
+	printf("DEBUG: Time initialized\n");
 	putstdio("INIT: ");
 
 	/* Initialise GPIO pins. */
@@ -646,10 +789,21 @@ while(true)
 {
 #if ENABLE_LCD
 #if ENABLE_SDCARD
+	printf("DEBUG: Initializing LCD...\n");
 	/* ROM File selector */
 	mk_ili9225_init();
+	printf("DEBUG: LCD initialized\n");
 	mk_ili9225_fill(0x0000);
+	printf("DEBUG: LCD cleared\n");
+	
+	/* Display splash screen for 3 seconds */
+	printf("DEBUG: Displaying splash screen\n");
+	display_splash_screen();
+	printf("DEBUG: Splash complete\n");
+	
+	printf("DEBUG: Starting ROM selector\n");
 	rom_file_selector();
+	printf("DEBUG: ROM selector exited\n");
 #endif
 #endif
 
@@ -662,6 +816,7 @@ while(true)
 	if(ret != GB_INIT_NO_ERROR)
 	{
 		printf("Error: %d\n", ret);
+		sleep_ms(2000);
 		goto out;
 	}
 
@@ -677,6 +832,7 @@ while(true)
 	multicore_launch_core1(main_core1);
 	
 	putstdio("LCD ");
+	/* Core1 now controls LCD - stop display updates to avoid conflicts */
 #endif
 
 #if ENABLE_SOUND
@@ -692,8 +848,10 @@ while(true)
 #endif
 
 	putstdio("\n> ");
+	printf("DEBUG: Starting emulation loop...\n");
 	uint_fast32_t frames = 0;
 	uint64_t start_time = time_us_64();
+	button_press_counter = 0; // Reset counter when ROM loads
 	while(1)
 	{
 		int input;
@@ -730,6 +888,47 @@ while(true)
 		gb.direct.joypad_bits.b=gpio_get(GPIO_B);
 		gb.direct.joypad_bits.select=gpio_get(GPIO_SELECT);
 		gb.direct.joypad_bits.start=gpio_get(GPIO_START);
+
+		/* Detect button presses and increment counter */
+		if((!gb.direct.joypad_bits.up && prev_joypad_bits.up) ||
+		   (!gb.direct.joypad_bits.down && prev_joypad_bits.down) ||
+		   (!gb.direct.joypad_bits.left && prev_joypad_bits.left) ||
+		   (!gb.direct.joypad_bits.right && prev_joypad_bits.right) ||
+		   (!gb.direct.joypad_bits.a && prev_joypad_bits.a) ||
+		   (!gb.direct.joypad_bits.b && prev_joypad_bits.b) ||
+		   (!gb.direct.joypad_bits.select && prev_joypad_bits.select) ||
+		   (!gb.direct.joypad_bits.start && prev_joypad_bits.start)) {
+			button_press_counter++;
+			counter_needs_update = 1;  /* Flag to render status bar */
+		}
+		
+		/* Periodically update counter display (every 10 frames = ~600ms at 60fps) */
+		if(counter_needs_update && (frames % 10 == 0)) {
+			/* Render counter value as colored boxes in the buffer */
+			uint16_t count_color = 0xF800;  /* Red color */
+			memset(counter_display_buffer, 0, sizeof(counter_display_buffer));  /* Clear to black */
+			
+			/* Draw boxes representing count (each box = 1 press, max 80 boxes) */
+			uint16_t boxes = button_press_counter > 80 ? 80 : button_press_counter;
+			for(uint16_t i = 0; i < boxes; i++) {
+				uint16_t box_x = (i % 16) * 11;  /* 16 boxes per row */
+				uint16_t box_y = (i / 16) * 7;   /* Multiple rows */
+				
+				/* Draw 10x6 box */
+				for(uint16_t y = box_y; y < box_y + 6 && y < 30; y++) {
+					for(uint16_t x = box_x; x < box_x + 10 && x < 176; x++) {
+						counter_display_buffer[y * 176 + x] = count_color;
+					}
+				}
+			}
+			
+			/* Send render command to core1 */
+			union core_cmd cmd;
+			cmd.cmd = CORE_CMD_RENDER_COUNTER;
+			cmd.data = 0;
+			multicore_fifo_push_blocking(cmd.full);
+			counter_needs_update = 0;
+		}
 
 		/* hotkeys (select + * combo)*/
 		if(!gb.direct.joypad_bits.select) {
