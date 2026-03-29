@@ -11,6 +11,36 @@ This fork includes changes done by me for [Pico-GB](https://www.youmaketech.com/
 
 Pico-GB is a [3d-printed Game Boy emulator handheld gaming console for Raspberry Pi Pico](https://www.youmaketech.com/pico-gb-gameboy-emulator-handheld-for-raspberry-pi-pico/) that ressembles to the original Nintendo Game Boy released in 1989.
 
+# Builds
+
+ST7789 build:
+
+```sh
+cmake -S . -B build -DPICO_GB_USE_ST7789=ON
+cmake --build build -j4
+```
+
+ST7789 build with firmware-driven chip select on GP21:
+
+```sh
+cmake -S . -B build-st7789-cs -DPICO_GB_USE_ST7789=ON -DPICO_GB_ST7789_USE_CS=ON
+cmake --build build-st7789-cs -j4
+```
+
+ILI9225 build:
+
+```sh
+cmake -S . -B build-ili -DPICO_GB_USE_ST7789=OFF
+cmake --build build-ili -j4
+```
+
+If you want to use make directly, run it inside the generated build directory:
+
+```sh
+cd build
+make -j4
+```
+
 # Videos
 * [Let's build a Game Boy Emulator on a Breadboard!](https://youtu.be/ThmwXpIsGWs)
 * [Build the ULTIMATE GameBoy Emulator for Raspberry Pi Pico](https://youtu.be/yauNQSS6nC4)
@@ -55,6 +85,22 @@ DISCLAIMER: Some links are affiliate links. As an Amazon Associate I receive a s
 * MAX98357A BCLK = GP27
 * MAX98357A LRC = GP28
 
+## ST7789 240x240 display option
+
+An ST7789 SPI display can also be built with this firmware.
+
+ST7789 wiring:
+
+* LCD SCL = GP18
+* LCD SDA = GP19
+* LCD RES = GP20
+* LCD DC = GP17
+* LCD LED = GP22
+
+The current ST7789 build assumes the module chip-select is tied active and is not driven by firmware.
+The working no-CS configuration for this module uses SPI mode 2 in firmware.
+If your module also exposes a CS pin and the tied-active build stays blank, connect `CS` to `GP21` and use the `PICO_GB_ST7789_USE_CS=ON` build.
+
 # Flashing the firmware
 * Download RP2040_GB.uf2 from the [releases page](https://github.com/YouMakeTech/Pico-GB/releases)
 * Push and hold the BOOTSEL button on the Pico, then connect to your computer using a micro USB cable. Release BOOTSEL once the drive RPI-RP2 appears on your computer.
@@ -71,6 +117,20 @@ The SD card is used to store game roms and save game progress. For this project,
 
 # Building from source
 The [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) is required to build this project. Make sure you are able to compile an [example project](https://github.com/raspberrypi/pico-examples#first--examples) before continuing.
+
+To build for the default ILI9225 display:
+
+```sh
+cmake -S . -B build-ili -DPICO_GB_USE_ST7789=OFF
+cmake --build build-ili
+```
+
+To build for the ST7789 240x240 display:
+
+```sh
+cmake -S . -B build-st7789 -DPICO_GB_USE_ST7789=ON
+cmake --build build-st7789
+```
 
 # Known issues and limitations
 * No copyrighted games are included with Pico-GB / RP2040-GB. For this project, you will need a FAT 32 formatted Micro SD card with roms you legally own. Roms must have the .gb extension.

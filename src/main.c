@@ -75,11 +75,24 @@
 #define GPIO_B		7
 #define GPIO_SELECT	8
 #define GPIO_START	9
+#if defined(PICO_GB_LCD_ST7789)
+#if defined(PICO_GB_ST7789_USE_CS)
+#define GPIO_CS		21
+#else
+#define GPIO_CS		0xFFu
+#endif
+#define GPIO_DC		17
+#else
 #define GPIO_CS		17
+#define GPIO_DC		20
+#endif
 #define GPIO_CLK	18
 #define GPIO_SDA	19
-#define GPIO_RS		20
+#if defined(PICO_GB_LCD_ST7789) && !defined(PICO_GB_ST7789_USE_CS)
+#define GPIO_RST	20
+#else
 #define GPIO_RST	21
+#endif
 #define GPIO_LED	22
 
 #if ENABLE_SOUND
@@ -107,12 +120,13 @@ static int lcd_line_busy = 0;
 static palette_t palette;	// Colour palette
 static uint8_t manual_palette_selected=0;
 static uint8_t sound_volume_level = I2S_VOLUME_LEVEL_DEFAULT;
-static volatile unsigned int button_press_counter = 0;
 
-/* Counter display buffer - for rendering in separate area */
-static uint16_t counter_display_buffer[176 * 30];  /* 176x30 pixels for status bar */
-static volatile uint8_t counter_needs_update = 0;
-static unsigned int last_counter_display_value = 0;
+#if defined(PICO_GB_LCD_ST7789)
+static uint8_t st7789_x_src_map[DISPLAY_GAME_RENDER_WIDTH];
+static uint16_t st7789_y_start_map[LCD_HEIGHT];
+static uint8_t st7789_y_repeat_map[LCD_HEIGHT];
+static bool st7789_scaler_ready = false;
+#endif
 
 static struct
 {
@@ -130,8 +144,12 @@ static struct
 #define SELECTOR_TITLE_Y 0
 #define SELECTOR_LIST_START_Y 16
 #define SELECTOR_CONFIG_LIST_START_Y 24
-#define SELECTOR_FOOTER_LINE1_Y 204
-#define SELECTOR_FOOTER_LINE2_Y 212
+#define SELECTOR_FOOTER_LINE1_Y (DISPLAY_HEIGHT - 16)
+#define SELECTOR_FOOTER_LINE2_Y (DISPLAY_HEIGHT - 8)
+#define SPLASH_X ((DISPLAY_WIDTH - SPLASH_WIDTH) / 2u)
+#define SPLASH_Y ((DISPLAY_HEIGHT - SPLASH_HEIGHT) / 2u)
+#define LOADING_TEXT_Y (SPLASH_Y + SPLASH_HEIGHT + 12u)
+#define LOADING_ROM_NAME_Y (LOADING_TEXT_Y + 10u)
 
 typedef enum launcher_pane_e {
 	LAUNCHER_PANE_ROMS = 0,
@@ -155,8 +173,6 @@ union core_cmd {
 #define CORE_CMD_IDLE_SET	2
 	/* Set a specific pixel. For debugging. */
 #define CORE_CMD_SET_PIXEL	3
-	/* Render counter status bar. */
-#define CORE_CMD_RENDER_COUNTER	4
 	uint8_t cmd;
 	uint8_t unused1;
 	uint8_t unused2;
@@ -180,12 +196,15 @@ void mk_ili9225_set_rst(bool state)
 
 void mk_ili9225_set_rs(bool state)
 {
-	gpio_put(GPIO_RS, state);
+	gpio_put(GPIO_DC, state);
 }
 
 void mk_ili9225_set_cs(bool state)
 {
+	(void)state;
+	#if !defined(PICO_GB_LCD_ST7789) || defined(PICO_GB_ST7789_USE_CS)
 	gpio_put(GPIO_CS, state);
+	#endif
 }
 
 void mk_ili9225_set_led(bool state)
@@ -196,6 +215,11 @@ void mk_ili9225_set_led(bool state)
 void mk_ili9225_spi_write16(const uint16_t *halfwords, size_t len)
 {
 	spi_write16_blocking(spi0, halfwords, len);
+}
+
+void mk_ili9225_spi_write8(const uint8_t *bytes, size_t len)
+{
+	spi_write_blocking(spi0, bytes, len);
 }
 
 void mk_ili9225_delay_ms(unsigned ms)
@@ -251,9 +275,38 @@ void gb_error(struct gb_s *gb, const enum gb_error_e gb_err, const uint16_t addr
 }
 
 #if ENABLE_LCD
+#if defined(PICO_GB_LCD_ST7789)
+static void st7789_init_scaler(void)
+{
+	if(st7789_scaler_ready) {
+		return;
+	}
+
+	for(uint16_t out_x = 0; out_x < DISPLAY_GAME_RENDER_WIDTH; out_x++) {
+		st7789_x_src_map[out_x] = (uint8_t)((out_x * LCD_WIDTH)
+			/ DISPLAY_GAME_RENDER_WIDTH);
+	}
+
+	for(uint16_t line = 0; line < LCD_HEIGHT; line++) {
+		uint16_t out_y_start = DISPLAY_GAME_Y_OFFSET +
+			(uint16_t)((line * DISPLAY_GAME_RENDER_HEIGHT) / LCD_HEIGHT);
+		uint16_t out_y_end = DISPLAY_GAME_Y_OFFSET +
+			(uint16_t)(((line + 1u) * DISPLAY_GAME_RENDER_HEIGHT) / LCD_HEIGHT);
+
+		st7789_y_start_map[line] = out_y_start;
+		st7789_y_repeat_map[line] = (uint8_t)(out_y_end - out_y_start);
+	}
+
+	st7789_scaler_ready = true;
+}
+#endif
+
 void core1_lcd_draw_line(const uint_fast8_t line)
 {
 	static uint16_t fb[LCD_WIDTH];
+	#if defined(PICO_GB_LCD_ST7789)
+	static uint16_t scaled_fb[DISPLAY_GAME_RENDER_WIDTH];
+	#endif
 
 	for(unsigned int x = 0; x < LCD_WIDTH; x++)
 	{
@@ -261,8 +314,22 @@ void core1_lcd_draw_line(const uint_fast8_t line)
 				[pixels_buffer[x] & 3];
 	}
 
-	mk_ili9225_set_x(line + 16);
+	#if defined(PICO_GB_LCD_ST7789)
+	st7789_init_scaler();
+
+	for(uint16_t out_x = 0; out_x < DISPLAY_GAME_RENDER_WIDTH; out_x++) {
+		scaled_fb[out_x] = fb[st7789_x_src_map[out_x]];
+	}
+
+	for(uint16_t repeat = 0; repeat < st7789_y_repeat_map[line]; repeat++) {
+		uint16_t out_y = st7789_y_start_map[line] + repeat;
+		mk_ili9225_set_x(out_y);
+		mk_ili9225_write_pixels(scaled_fb, DISPLAY_GAME_RENDER_WIDTH);
+	}
+	#else
+	mk_ili9225_set_x(line + DISPLAY_GAME_Y_OFFSET);
 	mk_ili9225_write_pixels(fb, LCD_WIDTH);
+	#endif
 	__atomic_store_n(&lcd_line_busy, 0, __ATOMIC_SEQ_CST);
 }
 
@@ -278,7 +345,8 @@ void main_core1(void)
 	mk_ili9225_fill(0x0000);
 
 	/* Set LCD window to DMG size. */
-	mk_ili9225_fill_rect(31,16,LCD_WIDTH,LCD_HEIGHT,0x0000);
+	mk_ili9225_fill_rect(DISPLAY_GAME_X_OFFSET, DISPLAY_GAME_Y_OFFSET,
+		DISPLAY_GAME_RENDER_WIDTH, DISPLAY_GAME_RENDER_HEIGHT, 0x0000);
 
 	// Sleep used for debugging LCD window.
 	//sleep_ms(1000);
@@ -296,16 +364,6 @@ void main_core1(void)
 		case CORE_CMD_IDLE_SET:
 			mk_ili9225_display_control(true, cmd.data);
 			break;
-
-		case CORE_CMD_RENDER_COUNTER:
-		{
-			/* Render counter status bar to bottom of screen (y=190-219) */
-			for(uint16_t y = 0; y < 30; y++) {
-				mk_ili9225_set_x(190 + y);
-				mk_ili9225_write_pixels(&counter_display_buffer[y * 176], 176);
-			}
-			break;
-		}
 
 		case CORE_CMD_NOP:
 		default:
@@ -588,6 +646,17 @@ static void rom_file_selector_draw_text(const char *text, uint16_t x,
 	mk_ili9225_text(text, x, y, 0xFFFF, highlighted ? 0xF800 : 0x0000);
 }
 
+static uint16_t center_text_x(const char *text)
+{
+	uint16_t text_width = (uint16_t)strlen(text) * 8u;
+
+	if(text_width >= DISPLAY_WIDTH) {
+		return 0;
+	}
+
+	return (DISPLAY_WIDTH - text_width) / 2u;
+}
+
 static void display_boot_mode_screen(void)
 {
 	mk_ili9225_fill(0x0000);
@@ -643,9 +712,8 @@ static void rom_file_selector_render(char filename[ROMS_PER_PAGE][256],
  * Display the Pico-Boy splash screen for 3 seconds
  */
 void display_splash_screen() {
-	// Display the embedded splash image centered on screen (176x220)
-	// Image is 100x100, so center at (60, 38)
-	mk_ili9225_blit((uint16_t *)splash_image, 60, 38, SPLASH_WIDTH, SPLASH_HEIGHT);
+	mk_ili9225_blit((uint16_t *)splash_image, SPLASH_X, SPLASH_Y,
+		SPLASH_WIDTH, SPLASH_HEIGHT);
 	
 	// Display splash for 3 seconds
 	sleep_ms(3000);
@@ -668,20 +736,19 @@ void display_loading_rom_screen(char *rom_name) {
 	
 	// Display the splash image (same position as startup)
 	printf("DEBUG: Drawing splash image\n");
-	mk_ili9225_blit((uint16_t *)splash_image, 60, 38, SPLASH_WIDTH, SPLASH_HEIGHT);
+	mk_ili9225_blit((uint16_t *)splash_image, SPLASH_X, SPLASH_Y,
+		SPLASH_WIDTH, SPLASH_HEIGHT);
 	
 	// Display "Loading ROM" text centered below splash
 	printf("DEBUG: Drawing 'Loading ROM' text\n");
-	mk_ili9225_text("Loading ROM", 55, 150, 0xFFFF, 0x0000);
+	mk_ili9225_text("Loading ROM", center_text_x("Loading ROM"),
+		LOADING_TEXT_Y, 0xFFFF, 0x0000);
 	
 	// Display ROM name centered below that (y=160)
 	printf("DEBUG: Drawing ROM name: %s\n", rom_name);
-	int rom_name_len = strlen(rom_name);
-	int rom_name_pixels = rom_name_len * 6;
-	int rom_name_x = (176 - rom_name_pixels) / 2;
-	if (rom_name_x < 0) rom_name_x = 0;
+	uint16_t rom_name_x = center_text_x(rom_name);
 	
-	mk_ili9225_text(rom_name, rom_name_x, 160, 0x07E0, 0x0000);
+	mk_ili9225_text(rom_name, rom_name_x, LOADING_ROM_NAME_Y, 0x07E0, 0x0000);
 	printf("DEBUG: display_loading_rom_screen COMPLETE\n");
 }
 
@@ -875,10 +942,12 @@ int main(void)
 	gpio_set_function(GPIO_B, GPIO_FUNC_SIO);
 	gpio_set_function(GPIO_SELECT, GPIO_FUNC_SIO);
 	gpio_set_function(GPIO_START, GPIO_FUNC_SIO);
+	#if !defined(PICO_GB_LCD_ST7789) || defined(PICO_GB_ST7789_USE_CS)
 	gpio_set_function(GPIO_CS, GPIO_FUNC_SIO);
+	#endif
 	gpio_set_function(GPIO_CLK, GPIO_FUNC_SPI);
 	gpio_set_function(GPIO_SDA, GPIO_FUNC_SPI);
-	gpio_set_function(GPIO_RS, GPIO_FUNC_SIO);
+	gpio_set_function(GPIO_DC, GPIO_FUNC_SIO);
 	gpio_set_function(GPIO_RST, GPIO_FUNC_SIO);
 	gpio_set_function(GPIO_LED, GPIO_FUNC_SIO);
 
@@ -890,8 +959,10 @@ int main(void)
 	gpio_set_dir(GPIO_B, false);
 	gpio_set_dir(GPIO_SELECT, false);
 	gpio_set_dir(GPIO_START, false);
+	#if !defined(PICO_GB_LCD_ST7789) || defined(PICO_GB_ST7789_USE_CS)
 	gpio_set_dir(GPIO_CS, true);
-	gpio_set_dir(GPIO_RS, true);
+	#endif
+	gpio_set_dir(GPIO_DC, true);
 	gpio_set_dir(GPIO_RST, true);
 	gpio_set_dir(GPIO_LED, true);
 	gpio_set_slew_rate(GPIO_CLK, GPIO_SLEW_RATE_FAST);
@@ -910,8 +981,20 @@ int main(void)
 	clock_configure(clk_peri, 0,
 			CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,
 			125 * 1000 * 1000, 125 * 1000 * 1000);
+	#if defined(PICO_GB_LCD_ST7789)
+	spi_init(spi0, 62500000);
+		#if defined(PICO_GB_ST7789_USE_CS)
+	spi_set_format(spi0, DISPLAY_SPI_BITS, SPI_CPOL_0, SPI_CPHA_0,
+		SPI_MSB_FIRST);
+		#else
+	spi_set_format(spi0, DISPLAY_SPI_BITS, SPI_CPOL_1, SPI_CPHA_0,
+		SPI_MSB_FIRST);
+		#endif
+	#else
 	spi_init(spi0, 30*1000*1000);
-	spi_set_format(spi0, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+	spi_set_format(spi0, DISPLAY_SPI_BITS, SPI_CPOL_0, SPI_CPHA_0,
+		SPI_MSB_FIRST);
+	#endif
 
 #if ENABLE_SOUND
 	// Allocate memory for the stream buffer
@@ -996,7 +1079,6 @@ while(true)
 	printf("DEBUG: Starting emulation loop...\n");
 	uint_fast32_t frames = 0;
 	uint64_t start_time = time_us_64();
-	button_press_counter = 0; // Reset counter when ROM loads
 	while(1)
 	{
 		int input;
@@ -1033,47 +1115,6 @@ while(true)
 		gb.direct.joypad_bits.b=gpio_get(GPIO_B);
 		gb.direct.joypad_bits.select=gpio_get(GPIO_SELECT);
 		gb.direct.joypad_bits.start=gpio_get(GPIO_START);
-
-		/* Detect button presses and increment counter */
-		if((!gb.direct.joypad_bits.up && prev_joypad_bits.up) ||
-		   (!gb.direct.joypad_bits.down && prev_joypad_bits.down) ||
-		   (!gb.direct.joypad_bits.left && prev_joypad_bits.left) ||
-		   (!gb.direct.joypad_bits.right && prev_joypad_bits.right) ||
-		   (!gb.direct.joypad_bits.a && prev_joypad_bits.a) ||
-		   (!gb.direct.joypad_bits.b && prev_joypad_bits.b) ||
-		   (!gb.direct.joypad_bits.select && prev_joypad_bits.select) ||
-		   (!gb.direct.joypad_bits.start && prev_joypad_bits.start)) {
-			button_press_counter++;
-			counter_needs_update = 1;  /* Flag to render status bar */
-		}
-		
-		/* Periodically update counter display (every 10 frames = ~600ms at 60fps) */
-		if(counter_needs_update && (frames % 10 == 0)) {
-			/* Render counter value as colored boxes in the buffer */
-			uint16_t count_color = 0xF800;  /* Red color */
-			memset(counter_display_buffer, 0, sizeof(counter_display_buffer));  /* Clear to black */
-			
-			/* Draw boxes representing count (each box = 1 press, max 80 boxes) */
-			uint16_t boxes = button_press_counter > 80 ? 80 : button_press_counter;
-			for(uint16_t i = 0; i < boxes; i++) {
-				uint16_t box_x = (i % 16) * 11;  /* 16 boxes per row */
-				uint16_t box_y = (i / 16) * 7;   /* Multiple rows */
-				
-				/* Draw 10x6 box */
-				for(uint16_t y = box_y; y < box_y + 6 && y < 30; y++) {
-					for(uint16_t x = box_x; x < box_x + 10 && x < 176; x++) {
-						counter_display_buffer[y * 176 + x] = count_color;
-					}
-				}
-			}
-			
-			/* Send render command to core1 */
-			union core_cmd cmd;
-			cmd.cmd = CORE_CMD_RENDER_COUNTER;
-			cmd.data = 0;
-			multicore_fifo_push_blocking(cmd.full);
-			counter_needs_update = 0;
-		}
 
 		/* hotkeys (select + * combo)*/
 		if(!gb.direct.joypad_bits.select) {

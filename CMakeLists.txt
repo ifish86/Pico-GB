@@ -6,13 +6,27 @@ project(RP2040_GB C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
+option(PICO_GB_USE_ST7789 "Build for ST7789 240x240 SPI display" OFF)
+option(PICO_GB_ST7789_USE_CS "Drive ST7789 chip select on GP21" OFF)
+
 pico_sdk_init()
 
 add_subdirectory(ext/FatFs_SPI build)
 
+set(RP2040_GB_LCD_SOURCE src/mk_ili9225.c)
+set(RP2040_GB_LCD_DEFINES)
+
+if(PICO_GB_USE_ST7789)
+    set(RP2040_GB_LCD_SOURCE src/mk_st7789.c)
+    list(APPEND RP2040_GB_LCD_DEFINES PICO_GB_LCD_ST7789=1)
+        if(PICO_GB_ST7789_USE_CS)
+                list(APPEND RP2040_GB_LCD_DEFINES PICO_GB_ST7789_USE_CS=1)
+        endif()
+endif()
+
 add_executable(RP2040_GB
         src/main.c
-        src/mk_ili9225.c
+        ${RP2040_GB_LCD_SOURCE}
         src/pico_boy_splash.c
         ext/minigb_apu/minigb_apu.c
         ext/i2s/i2s.c
@@ -29,6 +43,7 @@ target_link_libraries(RP2040_GB
         hardware_sync hardware_pll hardware_spi hardware_irq hardware_dma
         pico_binary_info)
 target_compile_definitions(RP2040_GB PRIVATE
+        ${RP2040_GB_LCD_DEFINES}
         PARAM_ASSERTIONS_DISABLE_ALL=1
         PICO_ENTER_USB_BOOT_ON_EXIT=1
         PICO_STDIO_ENABLE_CRLF_SUPPORT=0

@@ -25,8 +25,36 @@
 #include <stddef.h>
 #include <string.h>
 
+#if defined(PICO_GB_LCD_ST7789)
+# define DISPLAY_WIDTH 240u
+# define DISPLAY_HEIGHT 240u
+# define DISPLAY_SPI_BITS 8u
+# define SCREEN_SIZE_X 240u
+# define SCREEN_SIZE_Y 240u
+# define DISPLAY_GAME_RENDER_WIDTH 240u
+# define DISPLAY_GAME_RENDER_HEIGHT 216u
+#else
+# define DISPLAY_WIDTH 220u
+# define DISPLAY_HEIGHT 176u
+# define DISPLAY_SPI_BITS 16u
 #define SCREEN_SIZE_X 176u
 #define SCREEN_SIZE_Y 220u
+# define DISPLAY_GAME_RENDER_WIDTH 160u
+# define DISPLAY_GAME_RENDER_HEIGHT 144u
+#endif
+
+#define DISPLAY_GAME_X_OFFSET ((DISPLAY_WIDTH - DISPLAY_GAME_RENDER_WIDTH) / 2u)
+#define DISPLAY_GAME_Y_OFFSET ((DISPLAY_HEIGHT - DISPLAY_GAME_RENDER_HEIGHT) / 2u)
+#define DISPLAY_COUNTER_HEIGHT 30u
+#if defined(PICO_GB_LCD_ST7789)
+#define DISPLAY_COUNTER_WIDTH 88u
+#define DISPLAY_COUNTER_X 0u
+#define DISPLAY_COUNTER_Y 0u
+#else
+#define DISPLAY_COUNTER_WIDTH DISPLAY_WIDTH
+#define DISPLAY_COUNTER_X 0u
+#define DISPLAY_COUNTER_Y (DISPLAY_HEIGHT - DISPLAY_COUNTER_HEIGHT)
+#endif
 
 typedef enum {
 	ILI9225_COLOR_MODE_FULL = 0,
@@ -56,6 +84,12 @@ extern void mk_ili9225_set_cs(bool state);
  * \param state	Set to 0 on low output, else high.
  */
 extern void mk_ili9225_set_led(bool state);
+
+/**
+ * Sends bytes to the LCD using SPI. Return only after sending data.
+ * \param bytes Data to send.
+ */
+void mk_ili9225_spi_write8(const uint8_t *bytes, size_t len);
 
 /**
  * Sends data to the ILI9225 using SPI. Return only after sending data.
