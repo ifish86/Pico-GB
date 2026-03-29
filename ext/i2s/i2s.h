@@ -31,6 +31,20 @@
 #include <hardware/dma.h>
 #include "audio_i2s.pio.h"
 
+#define I2S_VOLUME_LEVEL_SILENT 0u
+#define I2S_VOLUME_LEVEL_10     1u
+#define I2S_VOLUME_LEVEL_20     2u
+#define I2S_VOLUME_LEVEL_30     3u
+#define I2S_VOLUME_LEVEL_40     4u
+#define I2S_VOLUME_LEVEL_50     5u
+#define I2S_VOLUME_LEVEL_60     6u
+#define I2S_VOLUME_LEVEL_70     7u
+#define I2S_VOLUME_LEVEL_80     8u
+#define I2S_VOLUME_LEVEL_90     9u
+#define I2S_VOLUME_LEVEL_100    10u
+#define I2S_VOLUME_LEVEL_COUNT  11u
+#define I2S_VOLUME_LEVEL_DEFAULT I2S_VOLUME_LEVEL_50
+
 typedef struct i2s_config 
 {
     uint32_t sample_freq;        
@@ -41,8 +55,8 @@ typedef struct i2s_config
     uint8_t  sm; 
     uint8_t  dma_channel;
     uint16_t dma_trans_count;
-    uint16_t *dma_buf;
-    uint8_t volume;
+    uint32_t *dma_buf;
+    uint8_t volume_level;
 } i2s_config_t;
 
 
@@ -50,6 +64,7 @@ i2s_config_t i2s_get_default_config(void);
 void i2s_init(i2s_config_t *i2s_config);
 void i2s_write(const i2s_config_t *i2s_config,const int16_t *samples,const size_t len);
 void i2s_dma_write(i2s_config_t *i2s_config,const int16_t *samples);
-void i2s_volume(i2s_config_t *i2s_config,uint8_t volume);
+void i2s_volume(i2s_config_t *i2s_config,uint8_t volume_level);
 void i2s_increase_volume(i2s_config_t *i2s_config);
 void i2s_decrease_volume(i2s_config_t *i2s_config);
+uint8_t i2s_volume_level_to_percent(uint8_t volume_level);

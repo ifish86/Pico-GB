@@ -172,4 +172,4 @@ void mk_ili9225_get_letter(uint16_t *fbuf,char letter,uint16_t color,uint16_t bg
  * Write text to the screen using the the coordinates as the upper-left corner of the text.
  * All characters have dimensions of 8x8 pixels.
  */
-void mk_ili9225_text(char *s,uint8_t x,uint8_t y,uint16_t color,uint16_t bgcolor);
+void mk_ili9225_text(const char *s,uint8_t x,uint8_t y,uint16_t color,uint16_t bgcolor);

@@ -106,6 +106,7 @@ static uint8_t ram[32768];
 static int lcd_line_busy = 0;
 static palette_t palette;	// Colour palette
 static uint8_t manual_palette_selected=0;
+static uint8_t sound_volume_level = I2S_VOLUME_LEVEL_DEFAULT;
 static volatile unsigned int button_press_counter = 0;
 
 /* Counter display buffer - for rendering in separate area */
@@ -124,6 +125,24 @@ static struct
 	unsigned up	: 1;
 	unsigned down	: 1;
 } prev_joypad_bits;
+
+#define ROMS_PER_PAGE 22
+#define SELECTOR_TITLE_Y 0
+#define SELECTOR_LIST_START_Y 16
+#define SELECTOR_CONFIG_LIST_START_Y 24
+#define SELECTOR_FOOTER_LINE1_Y 204
+#define SELECTOR_FOOTER_LINE2_Y 212
+
+typedef enum launcher_pane_e {
+	LAUNCHER_PANE_ROMS = 0,
+	LAUNCHER_PANE_CONFIG,
+} launcher_pane_t;
+
+typedef enum config_menu_item_e {
+	CONFIG_MENU_ITEM_VOLUME = 0,
+	CONFIG_MENU_ITEM_BOOT_MODE,
+	CONFIG_MENU_ITEM_COUNT,
+} config_menu_item_t;
 
 /* Multicore command structure. */
 union core_cmd {
@@ -510,7 +529,7 @@ void load_cart_rom_file(char *filename) {
 /**
  * Function used by the rom file selector to display one page of .gb rom files
  */
-uint16_t rom_file_selector_display_page(char filename[22][256],uint16_t num_page) {
+uint16_t rom_file_selector_display_page(char filename[ROMS_PER_PAGE][256],uint16_t num_page) {
 	sd_card_t *pSD=sd_get_by_num(0);
     DIR dj;
     FILINFO fno;
@@ -523,7 +542,7 @@ uint16_t rom_file_selector_display_page(char filename[22][256],uint16_t num_page
     }
 
 	/* clear the filenames array */
-	for(uint8_t ifile=0;ifile<22;ifile++) {
+	for(uint8_t ifile=0;ifile<ROMS_PER_PAGE;ifile++) {
 		strcpy(filename[ifile],"");
 	}
 
@@ -533,7 +552,7 @@ uint16_t rom_file_selector_display_page(char filename[22][256],uint16_t num_page
 
 	/* skip the first N pages */
 	if(num_page>0) {
-		while(num_file<num_page*22 && fr == FR_OK && fno.fname[0]) {
+		while(num_file<num_page*ROMS_PER_PAGE && fr == FR_OK && fno.fname[0]) {
 			num_file++;
 			fr=f_findnext(&dj, &fno);
 		}
@@ -541,7 +560,7 @@ uint16_t rom_file_selector_display_page(char filename[22][256],uint16_t num_page
 
 	/* store the filenames of this page */
 	num_file=0;
-    while(num_file<22 && fr == FR_OK && fno.fname[0]) {
+    while(num_file<ROMS_PER_PAGE && fr == FR_OK && fno.fname[0]) {
 		strcpy(filename[num_file],fno.fname);
         num_file++;
         fr=f_findnext(&dj, &fno);
@@ -549,12 +568,75 @@ uint16_t rom_file_selector_display_page(char filename[22][256],uint16_t num_page
 	f_closedir(&dj);
 	f_unmount(pSD->pcName);
 
-	/* display *.gb rom files on screen */
-	mk_ili9225_fill(0x0000);
-	for(uint8_t ifile=0;ifile<num_file;ifile++) {
-		mk_ili9225_text(filename[ifile],0,ifile*8,0xFFFF,0x0000);
-    }
 	return num_file;
+}
+
+static void rom_file_selector_cycle_volume(bool forward)
+{
+	if(forward) {
+		sound_volume_level = (sound_volume_level + 1) % I2S_VOLUME_LEVEL_COUNT;
+	} else if(sound_volume_level == 0) {
+		sound_volume_level = I2S_VOLUME_LEVEL_COUNT - 1;
+	} else {
+		sound_volume_level--;
+	}
+}
+
+static void rom_file_selector_draw_text(const char *text, uint16_t x,
+						 uint16_t y, bool highlighted)
+{
+	mk_ili9225_text(text, x, y, 0xFFFF, highlighted ? 0xF800 : 0x0000);
+}
+
+static void display_boot_mode_screen(void)
+{
+	mk_ili9225_fill(0x0000);
+	mk_ili9225_text("BOOT MODE", 0, 0, 0x07E0, 0x0000);
+	mk_ili9225_text("Entering USB update", 0, 32, 0xFFFF, 0x0000);
+	mk_ili9225_text("mode...", 0, 40, 0xFFFF, 0x0000);
+	mk_ili9225_text("Connect new firmware", 0, 64, 0xFFFF, 0x0000);
+	mk_ili9225_text("over USB.", 0, 72, 0xFFFF, 0x0000);
+	mk_ili9225_text("Display should remain", 0, 96, 0xFFFF, 0x0000);
+	mk_ili9225_text("until power changes.", 0, 104, 0xFFFF, 0x0000);
+	sleep_ms(500);
+}
+
+static void rom_file_selector_render(char filename[ROMS_PER_PAGE][256],
+					  uint16_t num_file, uint16_t num_page,
+					  uint8_t selected_rom, launcher_pane_t active_pane,
+					  config_menu_item_t selected_config_item)
+{
+	char page_text[24];
+	char volume_text[32];
+
+	mk_ili9225_fill(0x0000);
+
+	if(active_pane == LAUNCHER_PANE_ROMS) {
+		mk_ili9225_text("ROMS", 0, SELECTOR_TITLE_Y, 0x07E0, 0x0000);
+		snprintf(page_text, sizeof(page_text), "Page %u", (unsigned)num_page + 1);
+		mk_ili9225_text(page_text, 112, SELECTOR_TITLE_Y, 0x07E0, 0x0000);
+
+		if(num_file == 0) {
+			mk_ili9225_text("No ROM files found", 0, SELECTOR_LIST_START_Y, 0xFFFF, 0x0000);
+		} else {
+			for(uint8_t ifile = 0; ifile < num_file; ifile++) {
+				rom_file_selector_draw_text(filename[ifile], 0,
+					SELECTOR_LIST_START_Y + (ifile * 8),
+					ifile == selected_rom);
+			}
+		}
+	} else {
+		mk_ili9225_text("CONFIG", 0, SELECTOR_TITLE_Y, 0x07E0, 0x0000);
+		snprintf(volume_text, sizeof(volume_text), "Sound Volume: %u%%",
+			(unsigned)i2s_volume_level_to_percent(sound_volume_level));
+		rom_file_selector_draw_text(volume_text, 0, SELECTOR_CONFIG_LIST_START_Y,
+			selected_config_item == CONFIG_MENU_ITEM_VOLUME);
+		rom_file_selector_draw_text("USB Boot Mode", 0, SELECTOR_CONFIG_LIST_START_Y + 16,
+			selected_config_item == CONFIG_MENU_ITEM_BOOT_MODE);
+	}
+
+	mk_ili9225_text("A to Select", 0, SELECTOR_FOOTER_LINE1_Y, 0xFFFF, 0x0000);
+	mk_ili9225_text("B to toggle roms/config", 0, SELECTOR_FOOTER_LINE2_Y, 0xFFFF, 0x0000);
 }
 
 /**
@@ -612,21 +694,22 @@ void display_loading_rom_screen(char *rom_name) {
  */
 void rom_file_selector() {
 	printf("DEBUG: rom_file_selector() START\n");
-    uint16_t num_page;
-	char filename[22][256];
+	uint16_t num_page = 0;
+	char filename[ROMS_PER_PAGE][256];
 	uint16_t num_file;
+	uint8_t selected_rom = 0;
+	launcher_pane_t active_pane = LAUNCHER_PANE_ROMS;
+	config_menu_item_t selected_config_item = CONFIG_MENU_ITEM_VOLUME;
 	
 	printf("DEBUG: Displaying ROM file page\n");
 	/* display the first page with up to 22 rom files */
 	num_file=rom_file_selector_display_page(filename,num_page);
 	printf("DEBUG: Found %u ROM files\n", num_file);
-
-	/* select the first rom */
-	uint8_t selected=0;
-	mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+	rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+		selected_config_item);
 
 	/* get user's input */
-	bool up,down,left,right,a,b,select,start;
+	bool up,down,left,right,a,b,start;
 	while(true) {
 		up=gpio_get(GPIO_UP);
 		down=gpio_get(GPIO_DOWN);
@@ -634,43 +717,67 @@ void rom_file_selector() {
 		right=gpio_get(GPIO_RIGHT);
 		a=gpio_get(GPIO_A);
 		b=gpio_get(GPIO_B);
-		select=gpio_get(GPIO_SELECT);
 		start=gpio_get(GPIO_START);
 		if(!start) {
 			/* re-start the last game (no need to reprogram flash) */
 			break;
 		}
-		if(!a | !b) {
-			/* Show brief loading screen before ROM load */
-			mk_ili9225_fill(0x0000);
-			mk_ili9225_blit((uint16_t *)splash_image, 60, 38, SPLASH_WIDTH, SPLASH_HEIGHT);
-			mk_ili9225_text("Loading...", 70, 150, 0xFFFF, 0x0000);
-			mk_ili9225_text(filename[selected], 10, 160, 0x07E0, 0x0000);
-			
-			/* Silently load ROM without further display updates */
-			load_cart_rom_file(filename[selected]);
-			break;
-		}
-		if(!down) {
-			/* select the next rom */
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0x0000);
-			selected++;
-			if(selected>=num_file) selected=0;
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+
+		if(!b) {
+			active_pane = (active_pane == LAUNCHER_PANE_ROMS) ?
+				LAUNCHER_PANE_CONFIG : LAUNCHER_PANE_ROMS;
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
 			sleep_ms(150);
+			continue;
 		}
-		if(!up) {
-			/* select the previous rom */
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0x0000);
-			if(selected==0) {
-				selected=num_file-1;
-			} else {
-				selected--;
+
+		if(!a) {
+			if(active_pane == LAUNCHER_PANE_ROMS && num_file > 0) {
+				display_loading_rom_screen(filename[selected_rom]);
+				load_cart_rom_file(filename[selected_rom]);
+				break;
 			}
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+
+			if(active_pane == LAUNCHER_PANE_CONFIG) {
+				if(selected_config_item == CONFIG_MENU_ITEM_VOLUME) {
+					rom_file_selector_cycle_volume(true);
+					rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+						selected_config_item);
+					sleep_ms(150);
+					continue;
+				}
+
+				if(selected_config_item == CONFIG_MENU_ITEM_BOOT_MODE) {
+					display_boot_mode_screen();
+					reset_usb_boot(0, 0);
+				}
+
+				sleep_ms(150);
+				continue;
+			}
+		}
+
+		if(!down && active_pane == LAUNCHER_PANE_ROMS && num_file > 0) {
+			/* select the next rom */
+			selected_rom++;
+			if(selected_rom>=num_file) selected_rom=0;
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
 			sleep_ms(150);
 		}
-		if(!right) {
+		if(!up && active_pane == LAUNCHER_PANE_ROMS && num_file > 0) {
+			/* select the previous rom */
+			if(selected_rom==0) {
+				selected_rom=num_file-1;
+			} else {
+				selected_rom--;
+			}
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
+			sleep_ms(150);
+		}
+		if(!right && active_pane == LAUNCHER_PANE_ROMS) {
 			/* select the next page */
 			num_page++;
 			num_file=rom_file_selector_display_page(filename,num_page);
@@ -680,17 +787,52 @@ void rom_file_selector() {
 				num_file=rom_file_selector_display_page(filename,num_page);
 			}
 			/* select the first file */
-			selected=0;
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+			selected_rom=0;
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
 			sleep_ms(150);
 		}
-		if((!left) && num_page>0) {
+		if((!left) && active_pane == LAUNCHER_PANE_ROMS && num_page>0) {
 			/* select the previous page */
 			num_page--;
 			num_file=rom_file_selector_display_page(filename,num_page);
 			/* select the first file */
-			selected=0;
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+			selected_rom=0;
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
+			sleep_ms(150);
+		}
+		if(!down && active_pane == LAUNCHER_PANE_CONFIG) {
+			selected_config_item++;
+			if(selected_config_item >= CONFIG_MENU_ITEM_COUNT) {
+				selected_config_item = 0;
+			}
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
+			sleep_ms(150);
+		}
+		if(!up && active_pane == LAUNCHER_PANE_CONFIG) {
+			if(selected_config_item == 0) {
+				selected_config_item = CONFIG_MENU_ITEM_COUNT - 1;
+			} else {
+				selected_config_item--;
+			}
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
+			sleep_ms(150);
+		}
+		if(!right && active_pane == LAUNCHER_PANE_CONFIG &&
+			selected_config_item == CONFIG_MENU_ITEM_VOLUME) {
+			rom_file_selector_cycle_volume(true);
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
+			sleep_ms(150);
+		}
+		if(!left && active_pane == LAUNCHER_PANE_CONFIG &&
+			selected_config_item == CONFIG_MENU_ITEM_VOLUME) {
+			rom_file_selector_cycle_volume(false);
+			rom_file_selector_render(filename, num_file, num_page, selected_rom, active_pane,
+				selected_config_item);
 			sleep_ms(150);
 		}
 		tight_loop_contents();
@@ -781,7 +923,7 @@ int main(void)
 	i2s_config_t i2s_config = i2s_get_default_config();
 	i2s_config.sample_freq=AUDIO_SAMPLE_RATE;
 	i2s_config.dma_trans_count =AUDIO_SAMPLES;
-	i2s_volume(&i2s_config,2);
+	i2s_volume(&i2s_config,sound_volume_level);
 	i2s_init(&i2s_config);
 #endif
 
@@ -804,6 +946,9 @@ while(true)
 	printf("DEBUG: Starting ROM selector\n");
 	rom_file_selector();
 	printf("DEBUG: ROM selector exited\n");
+#if ENABLE_SOUND
+	i2s_volume(&i2s_config, sound_volume_level);
+#endif
 #endif
 #endif
 
@@ -936,10 +1081,12 @@ while(true)
 			if(!gb.direct.joypad_bits.up && prev_joypad_bits.up) {
 				/* select + up: increase sound volume */
 				i2s_increase_volume(&i2s_config);
+				sound_volume_level = i2s_config.volume_level;
 			}
 			if(!gb.direct.joypad_bits.down && prev_joypad_bits.down) {
 				/* select + down: decrease sound volume */
 				i2s_decrease_volume(&i2s_config);
+				sound_volume_level = i2s_config.volume_level;
 			}
 #endif
 			if(!gb.direct.joypad_bits.right && prev_joypad_bits.right) {

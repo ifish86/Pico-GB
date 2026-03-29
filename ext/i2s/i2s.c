@@ -24,6 +24,25 @@
 
 #include "i2s.h"
 
+uint8_t i2s_volume_level_to_percent(uint8_t volume_level) {
+    if(volume_level >= I2S_VOLUME_LEVEL_COUNT) {
+        volume_level = I2S_VOLUME_LEVEL_DEFAULT;
+    }
+
+    return volume_level * 10u;
+}
+
+static uint16_t i2s_volume_level_to_gain_q15(uint8_t volume_level)
+{
+	if(volume_level >= I2S_VOLUME_LEVEL_COUNT) {
+		volume_level = I2S_VOLUME_LEVEL_DEFAULT;
+	}
+
+    const uint32_t volume_percent = i2s_volume_level_to_percent(volume_level);
+
+    return (uint16_t)((volume_percent * 32768u) / 100u);
+}
+
 /**
  * return the default i2s context used to store information about the setup
  */
@@ -38,7 +57,7 @@ i2s_config_t i2s_get_default_config(void) {
         .dma_channel = 0,
         .dma_buf = NULL,
         .dma_trans_count = 0,
-        .volume = 0,
+		.volume_level = I2S_VOLUME_LEVEL_DEFAULT,
 	};
 
     return i2s_config;
@@ -109,14 +128,18 @@ void i2s_write(const i2s_config_t *i2s_config,const int16_t *samples,const size_
  *     sample: pointer to an array of dma_trans_count x 32 bits samples
  */
 void i2s_dma_write(i2s_config_t *i2s_config,const int16_t *samples) {
+	const uint16_t gain_q15 = i2s_volume_level_to_gain_q15(i2s_config->volume_level);
+	int16_t *scaled_samples = (int16_t *)i2s_config->dma_buf;
+
     /* Wait the completion of the previous DMA transfer */
     dma_channel_wait_for_finish_blocking(i2s_config->dma_channel);
     /* Copy samples into the DMA buffer */
-    if(i2s_config->volume==0) {
+    if(gain_q15 == 32768u) {
         memcpy(i2s_config->dma_buf,samples,i2s_config->dma_trans_count*sizeof(int32_t));
     } else {
         for(uint16_t i=0;i<i2s_config->dma_trans_count*2;i++) {
-            i2s_config->dma_buf[i] = samples[i]>>i2s_config->volume;
+			int32_t scaled_sample = (int32_t)samples[i] * gain_q15;
+			scaled_samples[i] = (int16_t)(scaled_sample >> 15);
         }
     }
     
@@ -129,19 +152,22 @@ void i2s_dma_write(i2s_config_t *i2s_config,const int16_t *samples) {
 /**
  * Adjust the output volume
  * i2s_config: I2S context obtained by i2s_get_default_config()
- *     volume: desired volume between 0 (highest. volume) and 16 (lowest volume)
+ *     volume_level: desired volume level between 0 (silent) and 10 (100%)
  */
-void i2s_volume(i2s_config_t *i2s_config,uint8_t volume) {
-    if(volume>16) volume=16;
-    i2s_config->volume=volume;
+void i2s_volume(i2s_config_t *i2s_config,uint8_t volume_level) {
+    if(volume_level >= I2S_VOLUME_LEVEL_COUNT) {
+        volume_level = I2S_VOLUME_LEVEL_DEFAULT;
+    }
+
+    i2s_config->volume_level = volume_level;
 }
 
 /**
  * Increases the output volume
  */
 void i2s_increase_volume(i2s_config_t *i2s_config) {
-    if(i2s_config->volume>0) {
-        i2s_config->volume--;
+    if(i2s_config->volume_level < (I2S_VOLUME_LEVEL_COUNT - 1)) {
+        i2s_config->volume_level++;
     }
 }
 
@@ -149,7 +175,7 @@ void i2s_increase_volume(i2s_config_t *i2s_config) {
  * Decreases the output volume
  */
 void i2s_decrease_volume(i2s_config_t *i2s_config) {
-    if(i2s_config->volume<16) {
-        i2s_config->volume++;
+    if(i2s_config->volume_level > 0) {
+        i2s_config->volume_level--;
     }
 }

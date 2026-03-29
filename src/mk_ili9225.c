@@ -1284,7 +1284,7 @@ void mk_ili9225_get_letter(uint16_t *fbuf,char l,uint16_t color,uint16_t bgcolor
 	}
 }
 
-void mk_ili9225_text(char *s,uint8_t x,uint8_t y,uint16_t color,uint16_t bgcolor) {
+void mk_ili9225_text(const char *s,uint8_t x,uint8_t y,uint16_t color,uint16_t bgcolor) {
 	uint16_t fbuf[8*8];
 	for(uint8_t i=0;i<strlen(s);i++) {
 		mk_ili9225_get_letter(fbuf,s[i],color,bgcolor);
