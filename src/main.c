@@ -49,6 +49,8 @@
 #include <hardware/flash.h>
 #include <hardware/timer.h>
 #include <hardware/vreg.h>
+#include <hardware/watchdog.h>
+#include <hardware/structs/watchdog.h>
 #include <pico/bootrom.h>
 #include <pico/stdio.h>
 #include <pico/stdlib.h>
@@ -65,6 +67,15 @@
 #include "i2s.h"
 #include "gbcolors.h"
 #include "pico_boy_splash.h"
+
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+#include "storage.h"
+#endif
+
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE) || defined(PICO_GB_ENABLE_USB_DISK_MODE)
+#include "usb_descriptors.h"
+#include "usb_msc_disk_mode.h"
+#endif
 
 /* GPIO Connections. */
 #define GPIO_UP		2
@@ -158,9 +169,33 @@ typedef enum launcher_pane_e {
 
 typedef enum config_menu_item_e {
 	CONFIG_MENU_ITEM_VOLUME = 0,
-	CONFIG_MENU_ITEM_BOOT_MODE,
+	CONFIG_MENU_ITEM_DISK_MODE,
+	CONFIG_MENU_ITEM_UPDATE_FIRMWARE,
 	CONFIG_MENU_ITEM_COUNT,
 } config_menu_item_t;
+
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE) || defined(PICO_GB_ENABLE_USB_DISK_MODE)
+#define PICO_GB_DISK_MODE_MAGIC 0x50474244u
+
+static bool take_disk_mode_request(void)
+{
+	if(watchdog_hw->scratch[0] != PICO_GB_DISK_MODE_MAGIC) {
+		return false;
+	}
+
+	watchdog_hw->scratch[0] = 0;
+	return true;
+}
+
+static void request_disk_mode_reboot(void)
+{
+	watchdog_hw->scratch[0] = PICO_GB_DISK_MODE_MAGIC;
+	watchdog_reboot(0, 0, 10);
+	for(;;) {
+		tight_loop_contents();
+	}
+}
+#endif
 
 /* Multicore command structure. */
 union core_cmd {
@@ -403,11 +438,18 @@ void lcd_draw_line(struct gb_s *gb, const uint8_t pixels[LCD_WIDTH],
 void read_cart_ram_file(struct gb_s *gb) {
 	char filename[16];
 	uint_fast32_t save_size;
-	UINT br;
-	
+	uint32_t bytes_read = 0;
+
 	gb_get_rom_name(gb,filename);
 	save_size=gb_get_save_size(gb);
 	if(save_size>0) {
+		#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+		if(!storage_read_save(filename, ram, save_size, &bytes_read)) {
+			printf("I read_cart_ram_file(%s): no save present\n", filename);
+		}
+		#else
+	UINT br;
+	
 		sd_card_t *pSD=sd_get_by_num(0);
 		FRESULT fr=f_mount(&pSD->fatfs,pSD->pcName,1);
 		if (FR_OK!=fr) {
@@ -422,14 +464,16 @@ void read_cart_ram_file(struct gb_s *gb) {
 		} else {
 			printf("E f_open(%s) error: %s (%d)\n",filename,FRESULT_str(fr),fr);
 		}
-		
+
 		fr=f_close(&fil);
 		if(fr!=FR_OK) {
 			printf("E f_close error: %s (%d)\n", FRESULT_str(fr), fr);
 		}
 		f_unmount(pSD->pcName);
+		bytes_read = br;
+		#endif
 	}
-	printf("I read_cart_ram_file(%s) COMPLETE (%lu bytes)\n",filename,save_size);
+	printf("I read_cart_ram_file(%s) COMPLETE (%lu bytes)\n",filename,(unsigned long)bytes_read);
 }
 
 /**
@@ -438,11 +482,18 @@ void read_cart_ram_file(struct gb_s *gb) {
 void write_cart_ram_file(struct gb_s *gb) {
 	char filename[16];
 	uint_fast32_t save_size;
-	UINT bw;
-	
+	uint32_t bytes_written = 0;
+
 	gb_get_rom_name(gb,filename);
 	save_size=gb_get_save_size(gb);
 	if(save_size>0) {
+		#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+		if(!storage_write_save(filename, ram, save_size, &bytes_written)) {
+			printf("E write_cart_ram_file(%s) failed\n", filename);
+		}
+		#else
+	UINT bw;
+	
 		sd_card_t *pSD=sd_get_by_num(0);
 		FRESULT fr=f_mount(&pSD->fatfs,pSD->pcName,1);
 		if (FR_OK!=fr) {
@@ -457,25 +508,35 @@ void write_cart_ram_file(struct gb_s *gb) {
 		} else {
 			printf("E f_open(%s) error: %s (%d)\n",filename,FRESULT_str(fr),fr);
 		}
-		
+
 		fr=f_close(&fil);
 		if(fr!=FR_OK) {
 			printf("E f_close error: %s (%d)\n", FRESULT_str(fr), fr);
 		}
 		f_unmount(pSD->pcName);
+		bytes_written = bw;
+		#endif
 	}
-	printf("I write_cart_ram_file(%s) COMPLETE (%lu bytes)\n",filename,save_size);
+	printf("I write_cart_ram_file(%s) COMPLETE (%lu bytes)\n",filename,(unsigned long)bytes_written);
 }
 
 /**
  * Load a .gb rom file in flash from the SD card 
  */ 
 void load_cart_rom_file(char *filename) {
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+	if(!storage_load_rom_to_flash(filename)) {
+		printf("E load_cart_rom_file(%s) failed\n", filename);
+		return;
+	}
+	printf("I load_cart_rom_file(%s) COMPLETE\n",filename);
+	return;
+	#else
 	printf("DEBUG: load_cart_rom_file(%s) START\n", filename);
 	UINT br;
 	uint8_t buffer[FLASH_SECTOR_SIZE];
 	sd_card_t *pSD=sd_get_by_num(0);
-	
+
 	printf("DEBUG: Mounting SD card...\n");
 	FRESULT fr=f_mount(&pSD->fatfs,pSD->pcName,1);
 	if (FR_OK!=fr) {
@@ -483,38 +544,36 @@ void load_cart_rom_file(char *filename) {
 		return;
 	}
 	printf("DEBUG: SD card mounted\n");
-	
+
 	FIL fil;
 	printf("DEBUG: Opening ROM file: %s\n", filename);
 	fr=f_open(&fil,filename,FA_READ);
 	if (fr==FR_OK) {
 		uint32_t file_size = f_size(&fil);
 		printf("DEBUG: ROM file opened, size: %lu bytes\n", file_size);
-		
-		// Sanity check: GB ROMs should be at least 32KB
+
 		if (file_size < 32768) {
 			printf("ERROR: ROM file too small (%lu bytes). Aborting.\n", file_size);
 			f_close(&fil);
 			f_unmount(pSD->pcName);
 			return;
 		}
-		
-		// Sanity check: Can't exceed available flash (1MB at offset 1MB)
+
 		if (FLASH_TARGET_OFFSET + file_size > PICO_FLASH_SIZE_BYTES) {
-			printf("ERROR: ROM + offset (0x%lx + 0x%lx) exceeds flash size (0x%x). Aborting.\n", 
+			printf("ERROR: ROM + offset (0x%lx + 0x%lx) exceeds flash size (0x%x). Aborting.\n",
 				FLASH_TARGET_OFFSET, file_size, PICO_FLASH_SIZE_BYTES);
 			f_close(&fil);
 			f_unmount(pSD->pcName);
 			return;
 		}
-		
+
 		printf("DEBUG: FLASH_TARGET_OFFSET = 0x%lx, PICO_FLASH_SIZE = 0x%x\n", FLASH_TARGET_OFFSET, PICO_FLASH_SIZE_BYTES);
 		printf("DEBUG: Starting sector erase/program...\n");
-		
+
 		uint32_t flash_target_offset=FLASH_TARGET_OFFSET;
 		uint32_t sector_count=0;
-		uint32_t max_sectors = (1024 * 1024) / FLASH_SECTOR_SIZE;  // Max 1MB ROM
-		
+		uint32_t max_sectors = (1024 * 1024) / FLASH_SECTOR_SIZE;
+
 		for(;;) {
 			printf("DEBUG: Reading sector %lu...\n", sector_count + 1);
 			f_read(&fil,buffer,sizeof buffer,&br);
@@ -523,56 +582,46 @@ void load_cart_rom_file(char *filename) {
 				printf("DEBUG: End of file reached\n");
 				break;
 			}
-			
+
 			sector_count++;
-			
-			// Safety check: abort if we exceed 1MB
+
 			if (sector_count > max_sectors) {
 				printf("ERROR: ROM exceeds maximum size (>1MB). Aborting.\n");
 				break;
 			}
-			
+
 			if(sector_count % 10 == 0) {
 				printf("DEBUG: Programmed sector %lu (%lu bytes total)\n", sector_count, sector_count * FLASH_SECTOR_SIZE);
 			}
 
 			printf("DEBUG: Erasing flash at offset 0x%lx\n", flash_target_offset);
 			fflush(stdout);
-			
-			// Disable interrupts to prevent USB/other interference with flash ops
+
 			uint32_t irq_status = save_and_disable_interrupts();
-			
 			uint64_t erase_start = time_us_64();
 			flash_range_erase(flash_target_offset,FLASH_SECTOR_SIZE);
 			uint64_t erase_time = time_us_64() - erase_start;
-			
-			// Re-enable interrupts
 			restore_interrupts(irq_status);
-			
+
 			printf("DEBUG: Erase complete (%llu us), programming...\n", erase_time);
 			fflush(stdout);
-			
-			// Disable interrupts again for program
+
 			irq_status = save_and_disable_interrupts();
-			
 			uint64_t prog_start = time_us_64();
 			flash_range_program(flash_target_offset,buffer,FLASH_SECTOR_SIZE);
 			uint64_t prog_time = time_us_64() - prog_start;
-			
-			// Re-enable interrupts
 			restore_interrupts(irq_status);
-			
+
 			printf("DEBUG: Program complete (%llu us)\n", prog_time);
 			fflush(stdout);
 
-			/* Next sector */
 			flash_target_offset+=FLASH_SECTOR_SIZE;
 		}
 		printf("DEBUG: All sectors programmed. Total: %lu sectors\n", sector_count);
 	} else {
 		printf("E f_open(%s) error: %s (%d)\n",filename,FRESULT_str(fr),fr);
 	}
-	
+
 	printf("DEBUG: Closing ROM file...\n");
 	fr=f_close(&fil);
 	if(fr!=FR_OK) {
@@ -582,12 +631,16 @@ void load_cart_rom_file(char *filename) {
 	f_unmount(pSD->pcName);
 
 	printf("I load_cart_rom_file(%s) COMPLETE (%lu bytes)\n",filename,br);
+	#endif
 }
 
 /**
  * Function used by the rom file selector to display one page of .gb rom files
  */
 uint16_t rom_file_selector_display_page(char filename[ROMS_PER_PAGE][256],uint16_t num_page) {
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+	return storage_list_rom_page(filename, ROMS_PER_PAGE, num_page);
+	#else
 	sd_card_t *pSD=sd_get_by_num(0);
     DIR dj;
     FILINFO fno;
@@ -599,16 +652,13 @@ uint16_t rom_file_selector_display_page(char filename[ROMS_PER_PAGE][256],uint16
         return 0;
     }
 
-	/* clear the filenames array */
 	for(uint8_t ifile=0;ifile<ROMS_PER_PAGE;ifile++) {
 		strcpy(filename[ifile],"");
 	}
 
-    /* search *.gb files */
-	uint16_t num_file=0;
-	fr=f_findfirst(&dj, &fno, "", "*.gb");
+    uint16_t num_file=0;
+    fr=f_findfirst(&dj, &fno, "", "*.gb");
 
-	/* skip the first N pages */
 	if(num_page>0) {
 		while(num_file<num_page*ROMS_PER_PAGE && fr == FR_OK && fno.fname[0]) {
 			num_file++;
@@ -616,7 +666,6 @@ uint16_t rom_file_selector_display_page(char filename[ROMS_PER_PAGE][256],uint16
 		}
 	}
 
-	/* store the filenames of this page */
 	num_file=0;
     while(num_file<ROMS_PER_PAGE && fr == FR_OK && fno.fname[0]) {
 		strcpy(filename[num_file],fno.fname);
@@ -627,6 +676,7 @@ uint16_t rom_file_selector_display_page(char filename[ROMS_PER_PAGE][256],uint16
 	f_unmount(pSD->pcName);
 
 	return num_file;
+	#endif
 }
 
 static void rom_file_selector_cycle_volume(bool forward)
@@ -660,7 +710,7 @@ static uint16_t center_text_x(const char *text)
 static void display_boot_mode_screen(void)
 {
 	mk_ili9225_fill(0x0000);
-	mk_ili9225_text("BOOT MODE", 0, 0, 0x07E0, 0x0000);
+	mk_ili9225_text("UPDATE FIRMWARE", 0, 0, 0x07E0, 0x0000);
 	mk_ili9225_text("Entering USB update", 0, 32, 0xFFFF, 0x0000);
 	mk_ili9225_text("mode...", 0, 40, 0xFFFF, 0x0000);
 	mk_ili9225_text("Connect new firmware", 0, 64, 0xFFFF, 0x0000);
@@ -669,6 +719,169 @@ static void display_boot_mode_screen(void)
 	mk_ili9225_text("until power changes.", 0, 104, 0xFFFF, 0x0000);
 	sleep_ms(500);
 }
+
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE) || defined(PICO_GB_ENABLE_USB_DISK_MODE)
+static void display_disk_mode_screen(bool host_connected, bool safe_to_exit)
+{
+	mk_ili9225_fill(0x0000);
+	mk_ili9225_text("DISK MODE", 0, 0, 0x07E0, 0x0000);
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+	mk_ili9225_text("Read-only safety mode", 0, 24, 0xFFFF, 0x0000);
+	mk_ili9225_text("USB storage writes are", 0, 32, 0xFFFF, 0x0000);
+	mk_ili9225_text("disabled for now.", 0, 40, 0xFFFF, 0x0000);
+	mk_ili9225_text("Eject the drive when", 0, 64, 0xFFFF, 0x0000);
+	mk_ili9225_text("finished.", 0, 72, 0xFFFF, 0x0000);
+	#else
+	mk_ili9225_text("SD card is exported", 0, 24, 0xFFFF, 0x0000);
+	mk_ili9225_text("over USB mass storage.", 0, 32, 0xFFFF, 0x0000);
+	mk_ili9225_text("Eject the drive when", 0, 40, 0xFFFF, 0x0000);
+	mk_ili9225_text("finished.", 0, 48, 0xFFFF, 0x0000);
+	#endif
+	if(host_connected) {
+		mk_ili9225_text("Host connected", 0, 104, 0x07E0, 0x0000);
+	} else {
+		mk_ili9225_text("Waiting for host...", 0, 104, 0xF800, 0x0000);
+	}
+	if(safe_to_exit) {
+		mk_ili9225_text("Press B to return", 0, 120, 0x07E0, 0x0000);
+	} else {
+		mk_ili9225_text("Press B to return", 0, 120, 0xFFFF, 0x0000);
+	}
+}
+
+static void display_disk_mode_stage_screen(const char *line1, const char *line2)
+{
+	mk_ili9225_fill(0x0000);
+	mk_ili9225_text("DISK MODE", 0, 0, 0x07E0, 0x0000);
+	if(line1 != NULL) {
+		mk_ili9225_text((char *)line1, 0, 40, 0xFFFF, 0x0000);
+	}
+	if(line2 != NULL) {
+		mk_ili9225_text((char *)line2, 0, 56, 0xFFFF, 0x0000);
+	}
+	mk_ili9225_text("B returns after start", 0, 112, 0xFFFF, 0x0000);
+}
+
+static void display_disk_mode_error_screen(const char *message)
+{
+	mk_ili9225_fill(0x0000);
+	mk_ili9225_text("DISK MODE", 0, 0, 0x07E0, 0x0000);
+	mk_ili9225_text("Disk Mode failed:", 0, 32, 0xF800, 0x0000);
+	mk_ili9225_text((char *)message, 0, 48, 0xFFFF, 0x0000);
+	mk_ili9225_text("Press B to return", 0, 120, 0x07E0, 0x0000);
+}
+
+static void display_disk_mode_blank_screen(void)
+{
+	mk_ili9225_fill(0x0000);
+	mk_ili9225_text("DISK MODE", 0, 0, 0x07E0, 0x0000);
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+	mk_ili9225_text("Storage is blank.", 0, 32, 0xFFFF, 0x0000);
+	mk_ili9225_text("Initialization is not", 0, 48, 0xF800, 0x0000);
+	mk_ili9225_text("safe in this firmware.", 0, 56, 0xF800, 0x0000);
+	mk_ili9225_text("Press B to return.", 0, 72, 0xFFFF, 0x0000);
+	mk_ili9225_text("Writable USB storage", 0, 96, 0xFFFF, 0x0000);
+	mk_ili9225_text("needs a dedicated mode.", 0, 104, 0xFFFF, 0x0000);
+	#else
+	mk_ili9225_text("No SD card detected.", 0, 32, 0xF800, 0x0000);
+	mk_ili9225_text("Insert a card, then", 0, 48, 0xFFFF, 0x0000);
+	mk_ili9225_text("re-enter Disk Mode.", 0, 56, 0xFFFF, 0x0000);
+	mk_ili9225_text("Press B to return.", 0, 80, 0x07E0, 0x0000);
+	#endif
+}
+
+static void wait_for_disk_mode_exit_button_release(void)
+{
+	absolute_time_t release_deadline = make_timeout_time_ms(500);
+
+	while(!time_reached(release_deadline) || !gpio_get(GPIO_B)) {
+		if(time_reached(release_deadline) && gpio_get(GPIO_B)) {
+			break;
+		}
+		tight_loop_contents();
+	}
+}
+
+static void wait_for_disk_mode_exit_button_press(void)
+{
+	while(gpio_get(GPIO_B)) {
+		tight_loop_contents();
+	}
+
+	while(!gpio_get(GPIO_B)) {
+		tight_loop_contents();
+	}
+}
+
+static void run_disk_mode(void)
+{
+	bool last_host_connected = false;
+	bool last_safe_to_exit = true;
+
+	display_disk_mode_stage_screen("Preparing storage...", NULL);
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+	if(!storage_prepare_host_access()) {
+		printf("E storage_prepare_host_access failed\n");
+		display_disk_mode_blank_screen();
+		wait_for_disk_mode_exit_button_release();
+		for(;;) {
+			if(!gpio_get(GPIO_B)) {
+				while(!gpio_get(GPIO_B)) {
+					tight_loop_contents();
+				}
+				return;
+			}
+
+			tight_loop_contents();
+		}
+	}
+	#endif
+
+	display_disk_mode_stage_screen("Starting USB...", NULL);
+	if(!usb_msc_disk_mode_enter()) {
+		printf("E usb_msc_disk_mode_enter failed\n");
+		#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+		storage_finish_host_access();
+		#endif
+		display_disk_mode_error_screen("usb init");
+		wait_for_disk_mode_exit_button_release();
+		wait_for_disk_mode_exit_button_press();
+		return;
+	}
+
+	display_disk_mode_screen(false, true);
+	wait_for_disk_mode_exit_button_release();
+
+	while(true) {
+		bool host_connected;
+		bool safe_to_exit;
+
+		usb_msc_disk_mode_task();
+		host_connected = usb_msc_disk_mode_host_connected();
+		safe_to_exit = usb_msc_disk_mode_was_ejected() || !host_connected;
+		if(host_connected != last_host_connected || safe_to_exit != last_safe_to_exit) {
+			display_disk_mode_screen(host_connected, safe_to_exit);
+			last_host_connected = host_connected;
+			last_safe_to_exit = safe_to_exit;
+		}
+
+		if(!gpio_get(GPIO_B)) {
+			while(!gpio_get(GPIO_B)) {
+				usb_msc_disk_mode_task();
+				tight_loop_contents();
+			}
+			break;
+		}
+		tight_loop_contents();
+	}
+
+	usb_msc_disk_mode_exit();
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+	storage_finish_host_access();
+	#endif
+	sleep_ms(250);
+}
+#endif
 
 static void rom_file_selector_render(char filename[ROMS_PER_PAGE][256],
 					  uint16_t num_file, uint16_t num_page,
@@ -700,8 +913,10 @@ static void rom_file_selector_render(char filename[ROMS_PER_PAGE][256],
 			(unsigned)i2s_volume_level_to_percent(sound_volume_level));
 		rom_file_selector_draw_text(volume_text, 0, SELECTOR_CONFIG_LIST_START_Y,
 			selected_config_item == CONFIG_MENU_ITEM_VOLUME);
-		rom_file_selector_draw_text("USB Boot Mode", 0, SELECTOR_CONFIG_LIST_START_Y + 16,
-			selected_config_item == CONFIG_MENU_ITEM_BOOT_MODE);
+		rom_file_selector_draw_text("Disk Mode", 0, SELECTOR_CONFIG_LIST_START_Y + 8,
+			selected_config_item == CONFIG_MENU_ITEM_DISK_MODE);
+		rom_file_selector_draw_text("Update Firmware", 0, SELECTOR_CONFIG_LIST_START_Y + 16,
+			selected_config_item == CONFIG_MENU_ITEM_UPDATE_FIRMWARE);
 	}
 
 	mk_ili9225_text("A to Select", 0, SELECTOR_FOOTER_LINE1_Y, 0xFFFF, 0x0000);
@@ -815,7 +1030,22 @@ void rom_file_selector() {
 					continue;
 				}
 
-				if(selected_config_item == CONFIG_MENU_ITEM_BOOT_MODE) {
+				if(selected_config_item == CONFIG_MENU_ITEM_DISK_MODE) {
+					#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+					display_disk_mode_screen(false, true);
+					sleep_ms(150);
+					request_disk_mode_reboot();
+					#elif defined(PICO_GB_ENABLE_USB_DISK_MODE)
+					printf("I rebooting into SD disk mode\n");
+					display_disk_mode_stage_screen("Rebooting into", "disk mode...");
+					sleep_ms(150);
+					request_disk_mode_reboot();
+					#endif
+					sleep_ms(150);
+					continue;
+				}
+
+				if(selected_config_item == CONFIG_MENU_ITEM_UPDATE_FIRMWARE) {
 					display_boot_mode_screen();
 					reset_usb_boot(0, 0);
 				}
@@ -912,7 +1142,15 @@ int main(void)
 {
 	static struct gb_s gb;
 	enum gb_init_error_e ret;
+	bool stdio_ready = false;
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE) || defined(PICO_GB_ENABLE_USB_DISK_MODE)
+	bool disk_mode_startup = take_disk_mode_request();
+	if(disk_mode_startup) {
+		usb_descriptor_set_disk_mode(true);
+	}
+	#endif
 	
+	#if !defined(PICO_GB_DISABLE_OVERCLOCK)
 	/* Overclock. */
 	{
 		const unsigned vco = 1596*1000*1000;	/* 266MHz */
@@ -923,15 +1161,34 @@ int main(void)
 		set_sys_clock_pll(vco, div1, div2);
 		sleep_ms(2);
 	}
+	#endif
 
 	/* Initialise USB serial connection for debugging. */
-	stdio_init_all();
-	sleep_ms(500);  // Give USB time to connect
-	printf("DEBUG: Pico starting...\n");
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE) || defined(PICO_GB_ENABLE_USB_DISK_MODE)
+	if(!disk_mode_startup)
+	#endif
+	{
+		stdio_init_all();
+		stdio_ready = true;
+		sleep_ms(500);  // Give USB time to connect
+		printf("DEBUG: Pico starting...\n");
+	}
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+	if(!storage_init()) {
+		printf("E storage_init failed\n");
+	}
+	if(!storage_ensure_formatted()) {
+		printf("E storage_ensure_formatted failed\n");
+	}
+	#endif
 	time_init();
+	if(stdio_ready) {
+		printf("DEBUG: Time initialized\n");
+	}
 	// sleep_ms(5000);
-	printf("DEBUG: Time initialized\n");
-	putstdio("INIT: ");
+	if(stdio_ready) {
+		putstdio("INIT: ");
+	}
 
 	/* Initialise GPIO pins. */
 	gpio_set_function(GPIO_UP, GPIO_FUNC_SIO);
@@ -996,7 +1253,14 @@ int main(void)
 		SPI_MSB_FIRST);
 	#endif
 
-#if ENABLE_SOUND
+	#if defined(PICO_GB_ENABLE_LOCAL_STORAGE) || defined(PICO_GB_ENABLE_USB_DISK_MODE)
+	if(disk_mode_startup) {
+		mk_ili9225_init();
+		run_disk_mode();
+	}
+	#endif
+
+#if ENABLE_SOUND && !defined(PICO_GB_DISABLE_AUDIO)
 	// Allocate memory for the stream buffer
 	stream=malloc(AUDIO_BUFFER_SIZE_BYTES);
     assert(stream!=NULL);
@@ -1029,8 +1293,15 @@ while(true)
 	printf("DEBUG: Starting ROM selector\n");
 	rom_file_selector();
 	printf("DEBUG: ROM selector exited\n");
-#if ENABLE_SOUND
+#if ENABLE_SOUND && !defined(PICO_GB_DISABLE_AUDIO)
 	i2s_volume(&i2s_config, sound_volume_level);
+#endif
+
+#if defined(PICO_GB_STOP_AFTER_SELECTOR)
+	printf("DEBUG: Selector test complete, stopping before GB init\n");
+	for(;;) {
+		tight_loop_contents();
+	}
 #endif
 #endif
 #endif
@@ -1063,7 +1334,7 @@ while(true)
 	/* Core1 now controls LCD - stop display updates to avoid conflicts */
 #endif
 
-#if ENABLE_SOUND
+#if ENABLE_SOUND && !defined(PICO_GB_DISABLE_AUDIO)
 	// Initialize audio emulation
 	audio_init();
 	
@@ -1091,7 +1362,7 @@ while(true)
 		} while(HEDLEY_LIKELY(gb.gb_frame == 0));
 
 		frames++;
-#if ENABLE_SOUND
+#if ENABLE_SOUND && !defined(PICO_GB_DISABLE_AUDIO)
 		if(!gb.direct.frame_skip) {
 			audio_callback(NULL, stream, AUDIO_BUFFER_SIZE_BYTES);
 			i2s_dma_write(&i2s_config, stream);
@@ -1118,7 +1389,7 @@ while(true)
 
 		/* hotkeys (select + * combo)*/
 		if(!gb.direct.joypad_bits.select) {
-#if ENABLE_SOUND
+#if ENABLE_SOUND && !defined(PICO_GB_DISABLE_AUDIO)
 			if(!gb.direct.joypad_bits.up && prev_joypad_bits.up) {
 				/* select + up: increase sound volume */
 				i2s_increase_volume(&i2s_config);

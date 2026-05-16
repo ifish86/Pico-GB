@@ -29,6 +29,10 @@ specific language governing permissions and limitations under the License.
 #include "my_debug.h"
 #include "sd_card.h"
 
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+#include "storage_flash.h"
+#endif
+
 #define TRACE_PRINTF(fmt, args...)
 //#define TRACE_PRINTF printf  // task_printf
 
@@ -39,6 +43,9 @@ specific language governing permissions and limitations under the License.
 DSTATUS disk_status(BYTE pdrv /* Physical drive nmuber to identify the drive */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+    if (pdrv == 1) return storage_flash_disk_status();
+#endif
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     sd_card_detect(p_sd);   // Fast: just a GPIO read
@@ -53,6 +60,9 @@ DSTATUS disk_initialize(
     BYTE pdrv /* Physical drive nmuber to identify the drive */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+    if (pdrv == 1) return storage_flash_disk_initialize();
+#endif
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     return sd_init(p_sd);  // See http://elm-chan.org/fsw/ff/doc/dstat.html
@@ -91,6 +101,9 @@ DRESULT disk_read(BYTE pdrv,  /* Physical drive nmuber to identify the drive */
                   UINT count    /* Number of sectors to read */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+    if (pdrv == 1) return storage_flash_disk_read(buff, sector, count);
+#endif
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     int rc = sd_read_blocks(p_sd, buff, sector, count);
@@ -109,6 +122,9 @@ DRESULT disk_write(BYTE pdrv, /* Physical drive nmuber to identify the drive */
                    UINT count        /* Number of sectors to write */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+    if (pdrv == 1) return storage_flash_disk_write(buff, sector, count);
+#endif
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     int rc = sd_write_blocks(p_sd, buff, sector, count);
@@ -126,6 +142,9 @@ DRESULT disk_ioctl(BYTE pdrv, /* Physical drive nmuber (0..) */
                    void *buff /* Buffer to send/receive control data */
 ) {
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
+#if defined(PICO_GB_ENABLE_LOCAL_STORAGE)
+    if (pdrv == 1) return storage_flash_disk_ioctl(cmd, buff);
+#endif
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
     switch (cmd) {
